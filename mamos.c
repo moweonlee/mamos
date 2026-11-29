@@ -4,6 +4,10 @@
 #include "mamos.h"
 #include "asm_link.c"
 
+#ifdef kernel_debug
+static OSSTACK debug_stacks[10][OS_STACK_SIZE / sizeof(OSSTACK)];
+#endif
+
 /* Debugging function */
 void dump_task_bitmap(){
 	int i = 0;
@@ -22,10 +26,10 @@ void dump_task_bitmap(){
 void dump_list(task* _plist[MAX_TASK]){
 	int i = 0 ;
 	task* _task;
-	printf("prio: 0 1 2 3 4 5 6 7 8 9\n");
+	printf("prio: 0 1 2 3 4 5 6 7\n");
 	for(i = 0 ; i < MAX_TASK ; i++){
 		_task = _plist[i];
-		printf("%d   : ");
+		printf("%d   : ", i);
 		while(_task != NULL){
 			printf("1 ");
 			_task = _task->next;
@@ -34,24 +38,17 @@ void dump_list(task* _plist[MAX_TASK]){
 	}
 }
 
-/* This function must be rewritten, but I write this function to describe its functionality */
+/* Called with interrupts disabled after acknowledging the timer interrupt. */
 void isr_rtc(){
 	event_s* _pusing;
 	task** _pwaitlist;
 	task* _ptask;
 	int i= 0 ;
-	
-	if(--t_pcrn->t_timer_count==0){	
+	int slice_expired = --t_pcrn->t_timer_count == 0;
+
+	if (slice_expired) {
 		/* restore t_timer_count as default value */
 		t_pcrn->t_timer_count = TIME_TO_RUN;	
-		/* There must be another task to run */
-		if(t_rdy_list[t_pcrn->t_sta_id] != NULL){
-			/* Current task must be inserted to final position in priority table */
-			t_rdy_list_end[t_pcrn->t_sta_id]->next = t_pcrn;
-			t_pcrn->prev = t_rdy_list_end[t_pcrn->t_sta_id];
-			t_rdy_list_end[t_pcrn->t_sta_id] = t_pcrn;
-			switch_task();
-		}
 	}
 	_pusing = using_event;
 	while(_pusing != NULL){
@@ -59,13 +56,17 @@ void isr_rtc(){
 		for(i = 0 ; i < MAX_TASK ; i++){
 			_ptask = _pwaitlist[i];
 			while(_ptask != NULL){
+				task *next_waiter = _ptask->next;
 				/* Check if this event waited sufficiently */ 	
 				if(--_ptask->t_timer_count==0){
 
 					/* remove this fully-waiting task from event waiting list */
 					if(_ptask->prev == NULL){
 						_pwaitlist[i] = _ptask->next;
-						_ptask->next->prev = NULL;
+						if (_ptask->next != NULL)
+							_ptask->next->prev = NULL;
+						else
+							_pusing->e_wait_bitmap &= ~bit_index[i];
 					}
 					else if(_ptask->next != NULL){
 						_ptask->next->prev =_ptask->prev;
@@ -88,16 +89,24 @@ void isr_rtc(){
 						t_rdy_list[_ptask->t_sta_id] = _ptask;
 					}
 				}
-				_ptask = _ptask->next;
+				_ptask = next_waiter;
 			}
 		}
 		_pusing = _pusing->next;
+	}
+	if (slice_expired && t_rdy_list[t_pcrn->t_sta_id] != NULL) {
+		enqueue_ready(t_pcrn);
+		switch_task();
+	} else {
+		reschedule_if_needed();
 	}
 }
 
 void enable_interrupt(void){
 	/*put_idt(num, fp,type);*/
 #ifndef kernel_debug
+	extern void _enable_interrupt(void);
+	extern void _enable_PIC(void);
 	_enable_interrupt();    // register idt
 	_enable_PIC();          // unmask proper interrupt, need to be parameterized
 #endif
@@ -128,7 +137,8 @@ void put_idt(int num, void *_ihandler, unsigned char type){
 	desc[num].ihandler_high = (unsigned short) (ihandler >> 16);
 }
 
-void count10(void){
+void count10(void *args){
+	(void)args;
 	int i,j ;
 	for(i = 0 ; i < 100; i++)
 		for(j = 0 ; j < 10000 ; j++)
@@ -154,6 +164,7 @@ void file_read(){
 		
 	}
 	switch_task();
+	INTERRUPT_ON();
 }
 
 /* Some pseudo code for context-switching*/
@@ -169,67 +180,79 @@ void file_read(){
  * 
  */
 
-/* make_task do not make function ready state 
- * Description: 
- * 	id	: Task priority
- * 	_func 	: Application function
- * 	bos	: Stack pointer
- *
- * 	ERR_CODE: err_core
- */
+/* Returning tasks release their task slot and leave their stack behind. */
+static void task_entry(void)
+{
+	task *finished;
 
-ERR_CODE make_task(unsigned int _task_id, void* _func,OSSTACK *bos){
-	task* ptsk;
-	if(t_empty_head == NULL)
+	INTERRUPT_ENABLE();
+	t_pcrn->t_func(NULL);
+
+	INTERRUPT_OFF();
+	finished = t_pcrn;
+	finished->next = t_empty_head;
+	t_empty_head = finished;
+	switch_task();
+	prn_errcode("No task available after task exit\n");
+}
+
+ERR_CODE make_task(unsigned int priority, void (*entry)(void *), OSSTACK *bos)
+{
+	task *ptsk;
+	OSSTACK *stack;
+
+	if (priority >= MAX_TASK)
+		return INVALID_PRIORITY;
+	if (t_empty_head == NULL)
 		return NO_MORE_TASK;
+
 	ptsk = t_empty_head;
-	t_empty_head = t_empty_head->next;
-	ptsk->t_sta_id = _task_id;
-	ptsk->t_func = _func;
-	ptsk->prev = NULL;
+	t_empty_head = ptsk->next;
+	ptsk->t_sta_id = priority;
+	ptsk->t_func = entry;
 	ptsk->t_timer_count = TIME_TO_RUN;
 
-	if(t_rdy_list[_task_id] == NULL){
-		ptsk->next = NULL;
-		t_rdy_list[_task_id] = ptsk;
-		t_rdy_list_end[_task_id] = ptsk;
-		t_rdy_bitmap |= bit_index[_task_id];
-	}
-	else{
-		ptsk->next = t_rdy_list[_task_id];
-		t_rdy_list[_task_id]->prev = ptsk;
-		t_rdy_list[_task_id] = ptsk;
-	}
+	/* Match x86_switch_stack's four pops and return address. */
+	stack = bos + OS_STACK_SIZE / sizeof(*stack);
+	*--stack = 0; /* Unused return address for task_entry. */
+	*--stack = (OSSTACK)task_entry;
+	*--stack = 0; /* EBP */
+	*--stack = 0; /* EBX */
+	*--stack = 0; /* ESI */
+	*--stack = 0; /* EDI */
+	ptsk->tos = stack;
+	enqueue_ready(ptsk);
 	return NO_ERR;
 }
 
-/* Function OS_start
- * It moves tasks from global task table to ready table while setting ready bitmap
- */
-void OS_start(void){
-	int i = 0 ;
-
-	if(t_rdy_bitmap == '\0'){
+void OS_start(void)
+{
+	INTERRUPT_OFF();
+	if (t_rdy_bitmap == 0)
 		prn_errcode("NO task created\n");
-	}
-	t_pcrn = t_rdy_list[map_table[t_rdy_bitmap]];
-
-	/* If there is another task which has the same highest priority */
-	if(t_pcrn->next != NULL)
-		t_rdy_list[map_table[t_rdy_bitmap]] = t_pcrn->next;
-	else{
-		t_rdy_list[t_pcrn->t_sta_id] == NULL;
-		t_rdy_bitmap &= ~bit_index[t_pcrn->t_sta_id];
-	}
 	switch_task();
-
-	/* execute the function */
+	INTERRUPT_ON();
 }
 
-void run_idle_task(void){
-	int i = 0 ;
-	while(1)
-		switch_task();
+void run_idle_task(void *args)
+{
+	(void)args;
+	while (1) {
+		INTERRUPT_OFF();
+		if (t_rdy_bitmap != 0) {
+			enqueue_ready(t_pcrn);
+			switch_task();
+		}
+		else {
+#ifdef kernel_debug
+			exit(0);
+#else
+			/* STI delays interrupt delivery until after HLT begins. */
+			__asm__ volatile ("sti; hlt" : : : "memory");
+#endif
+		}
+		INTERRUPT_ON();
+	}
 }
 
 void initOS(void){
@@ -242,7 +265,11 @@ void initOS(void){
 		t_empty_list[i+1].prev = &t_empty_head[i];
 	}	
 	t_empty_head[i].next = NULL;
-	make_task(8, run_idle_task, OS_Idle_Stack);
+#ifdef kernel_debug
+	make_task(MAX_TASK - 1, run_idle_task, debug_stacks[9]);
+#else
+	make_task(MAX_TASK - 1, run_idle_task, OS_Idle_Stack);
+#endif
 }
 
 void initEvent(void){
@@ -297,6 +324,7 @@ ERR_CODE kill_sema(event_s* _sema){
 	}
 	else{
 		_sema->e_kill_request = PLEASE_KILL_IT;
+		INTERRUPT_ON();
 		return REQUEST_DEATH;
 		/* Some task is using this mutex */
 	}
@@ -312,16 +340,14 @@ ERR_CODE try_sema(event_s* _psema){
 		/* A case current task must be slept */
 		if(_psema->e_event_wait[t_pcrn->t_sta_id] == NULL){
 			_psema->e_event_wait[t_pcrn->t_sta_id] = t_pcrn;
-			_psema->e_wait_bitmap &= bit_index[t_pcrn->t_sta_id];
+			_psema->e_wait_bitmap |= bit_index[t_pcrn->t_sta_id];
 		}
 		else{
 			t_pcrn->next = _psema->e_event_wait[t_pcrn->t_sta_id];
 			_psema->e_event_wait[t_pcrn->t_sta_id]->prev = t_pcrn;
 			_psema->e_event_wait[t_pcrn->t_sta_id] = t_pcrn;
 		}
-		INTERRUPT_ON();
-		switch_task();	
-		INTERRUPT_OFF();
+		switch_task();
 		if(_psema->e_count == 0){
 			/* rtc woke me up, but it failed to get mutex */
 			/* current task was already deleted from waiting list, So there is nothing I need to do.*/
@@ -342,12 +368,15 @@ ERR_CODE rel_sema(event_s* _psema){
 
 	task* t_task;
 
-	if(_psema->e_type != EVENT_SEMA) 
+	if(_psema->e_type != EVENT_SEMA) {
+		INTERRUPT_ON();
 		return TRY_TO_WRONG_REL;
+	}
 
 	_psema->e_count +=1;
 
 	if(_psema->e_wait_bitmap == 0){
+		INTERRUPT_ON();
 		return NO_ERR;
 	}
 
@@ -372,8 +401,9 @@ ERR_CODE rel_sema(event_s* _psema){
 		t_rdy_list[t_task->t_sta_id] = t_task;
 	}
 
+	reschedule_if_needed();
 	INTERRUPT_ON();
-	switch_task();
+	return NO_ERR;
 }
 
 event_s* make_mutex(void){	
@@ -461,6 +491,7 @@ ERR_CODE kill_mutex(event_s* _mutex){
 	}
 	else{
 		_mutex->e_kill_request = PLEASE_KILL_IT;
+		INTERRUPT_ON();
 		return REQUEST_DEATH;
 		
 		/* Some task is using this mutex */
@@ -481,14 +512,14 @@ ERR_CODE try_mutex(event_s* _mutex){
 		/* A case current task must be slept */
 		if(_mutex->e_event_wait[t_pcrn->t_sta_id] == NULL){
 			_mutex->e_event_wait[t_pcrn->t_sta_id] = t_pcrn;
+			_mutex->e_wait_bitmap |= bit_index[t_pcrn->t_sta_id];
 		}
 		else{
 			t_pcrn->next = _mutex->e_event_wait[t_pcrn->t_sta_id];
+			t_pcrn->next->prev = t_pcrn;
 			_mutex->e_event_wait[t_pcrn->t_sta_id] = t_pcrn;
 		}
-		INTERRUPT_ON();
-		switch_task();	
-		INTERRUPT_OFF();
+		switch_task();
 		if(_mutex->e_count == 0){
 			/* rtc woke me up, but I failed to get mutex */
 			/* Event already deleted from waiting list, So there is nothing I have to do.*/
@@ -508,13 +539,16 @@ ERR_CODE rel_mutex(event_s *_mutex){
 	INTERRUPT_OFF();
 
 	task* t_task;
-	if( (_mutex->e_type != EVENT_MUTEX) ||(_mutex->e_count != 0))
+	if( (_mutex->e_type != EVENT_MUTEX) ||(_mutex->e_count != 0)) {
+		INTERRUPT_ON();
 		return TRY_TO_WRONG_REL;
+	}
 
 	_mutex->e_count = 1;
 	_mutex->e_owner = NULL;
 
 	if(_mutex->e_wait_bitmap == 0){
+		INTERRUPT_ON();
 		return NO_ERR;
 	}
 
@@ -539,19 +573,23 @@ ERR_CODE rel_mutex(event_s *_mutex){
 		t_rdy_list[t_task->t_sta_id] = t_task;
 	}
 
+	reschedule_if_needed();
 	INTERRUPT_ON();
-	switch_task();
+	return NO_ERR;
 }
 
 #ifndef	kernel_debug
 int start_kernel(void){
 #endif
 #ifdef kernel_debug
-#pragma message("elf32 format executable kernel(all asm functionality is disabled")
 int main(void){
 #endif
 	initOS();
 
+#ifdef kernel_debug
+	for (unsigned int i = 0; i < 9; ++i)
+		make_task(i < 2 ? i + 1 : 3, count10, debug_stacks[i]);
+#else
 	make_task(1, count10, OS_STACK0);
 	make_task(2, count10, OS_STACK1);
 	make_task(3, count10, OS_STACK2);
@@ -561,6 +599,7 @@ int main(void){
 	make_task(3, count10, OS_STACK6);
 	make_task(3, count10, OS_STACK7);
 	make_task(3, count10, OS_STACK8);
+#endif
 
 	OS_start();
 	dump_list(t_rdy_list);

@@ -7,39 +7,33 @@
         {       fprintf(stderr, "%s", args);\
                 exit(1);\
         }
-#ifndef kernel_debug
-	#ifdef x86
-	        #define INTERRUPT_OFF()\
-	                __asm("pushf");\
-	                __asm("cli");
-	
-	        #define INTERRUPT_ON()\
-	                __asm("popf");
-	#elif arm
-	        #define INTERRUPT_ON()\
-	                no_func();
-	
-	        #define INTERRUPT_OFF()\
-	                no_func();
-	#endif
-#else
-	#define INTERRUPT_OFF()\
-		return;
-	#define INTERRUPT_ON()\
-		return;
-#endif
+#ifdef kernel_debug
+#define INTERRUPT_OFF() ((void)0)
+#define INTERRUPT_ON() ((void)0)
+#define INTERRUPT_ENABLE() ((void)0)
+#elif defined(x86)
+static inline unsigned long interrupt_save(void)
+{
+	unsigned long flags;
+	__asm__ volatile ("pushfl; popl %0; cli" : "=r"(flags) : : "memory", "cc");
+	return flags;
+}
 
+#define INTERRUPT_OFF() unsigned long interrupt_flags = interrupt_save()
+#define INTERRUPT_ON() \
+	__asm__ volatile ("pushl %0; popfl" : : "r"(interrupt_flags) : "memory", "cc")
+#define INTERRUPT_ENABLE() __asm__ volatile ("sti" : : : "memory")
+#endif
 
 void dump_task_bitmap(void);
 void sp_dump(void);
 void run_idle(void);
-ERR_CODE make_task(unsigned int, void *, OSSTACK *bos);
+ERR_CODE make_task(unsigned int, void (*entry)(void *), OSSTACK *bos);
 void initOS(void);
 void initEvent(void);
 void OS_sched(void);
 void file_read();
 void switch_task(void);
-void _switch_task(void);
 void* get_cur_sp(void);
 void set_sp(void*);
 void enable_interrupt(void);

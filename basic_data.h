@@ -14,6 +14,7 @@ typedef signed int ERR_CODE;
 #define TRY_TO_WRONG_REL 3
 #define NOT_OWNER 4
 #define REQUEST_DEATH 5
+#define INVALID_PRIORITY 6
 
 #define TIME_TO_RUN 100;
 
@@ -31,9 +32,13 @@ typedef signed int ERR_CODE;
 
 #define IDT_ADDR 0x9f800
 #define IDTS_INDEX 0x18 // bytes offset of interrupt descriptor table
-#define OS_STACK_SIZE 0xff // default stack size is 0xff (256bytes)
+#ifdef kernel_debug
+#define OS_STACK_SIZE 4096 /* bytes per host stack */
+#else
+#define OS_STACK_SIZE 256 /* bytes per kernel stack */
+#endif
 
-#define OS_Idle_Stack  (int*)0x100000 + ((MAX_TASK + MAX_FREE_TASK) * OS_STACK_SIZE)
+#define OS_Idle_Stack  (int *)(0x100000 + (MAX_TASK + MAX_FREE_TASK) * OS_STACK_SIZE)
 
 #if OS_TASKS > 0
         #define OS_STACK0 (int*)0x100000
@@ -88,7 +93,7 @@ struct _event_s{
 	unsigned char e_kill_request;
 	/* waiting list for event */
 	task* e_event_wait[MAX_TASK];
-	char e_wait_bitmap;
+	unsigned char e_wait_bitmap;
 };
 event_s _free_event[MAX_EVENT] = {0};
 event_s* free_event;
@@ -114,13 +119,10 @@ struct _idt_desc{
 };
 
 /* ready task bitmap table */
-char t_rdy_bitmap='\0';
+unsigned char t_rdy_bitmap = 0;
 
 /* current running task (the highest priority)*/
 task* t_pcrn;
-
-/* the highest priority task */
-task* t_phigh;
 
 /* ready table */
 task* t_rdy_list[MAX_TASK] = {0};
